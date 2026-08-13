@@ -1,0 +1,174 @@
+# Local OpenClaw for `podman kube play`.
+#
+# Run:   podman kube play --publish 127.0.0.1:18789:18789 openclaw.yaml
+# Stop:  podman kube down openclaw.yaml
+#
+# Persists state in a podman named volume (openclaw-home). Reachable only on
+# localhost:18789. The bearer token gates access; the OpenAI key comes from the
+# openclaw-llm Secret below (replace REPLACE_ME before use).
+---
+# Gateway access token users present as: Authorization: Bearer <token>
+# Generate your own: openssl rand -hex 32
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openclaw-gateway-token
+type: Opaque
+stringData:
+  token: e4e930f181193bd633c0fd5109cdfd9b5f62ea42e887b7db7db7749641634792
+---
+# LLM provider API key. Replace the placeholder with a real key before running.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openclaw-llm
+type: Opaque
+stringData:
+  api-key: REPLACE_ME
+---
+# Seed configuration (same as the OpenShift deployment).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openclaw-config
+data:
+  openclaw.json: |
+    {
+      "gateway": {
+        "mode": "local",
+        "bind": "lan",
+        "auth": { "mode": "token" },
+        "controlUi": {
+          "dangerouslyAllowHostHeaderOriginFallback": true,
+          "dangerouslyDisableDeviceAuth": true
+        }
+      },
+      "agents": {
+        "defaults": {
+          "model": { "primary": "openai/gpt-5.5" },
+          "workspace": "~/.openclaw/workspace"
+        },
+        "list": [
+          {
+            "id": "default",
+            "name": "OpenClaw Assistant",
+            "workspace": "~/.openclaw/workspace"
+          }
+        ]
+      },
+      "models": {
+        "providers": {
+          "openai": {
+            "baseUrl": "https://api.openai.com/v1",
+            "models": [
+              { "id": "gpt-5.5", "name": "GPT-5.5" },
+              { "id": "gpt-5.4", "name": "GPT-5.4" },
+              { "id": "gpt-5.4-mini", "name": "GPT-5.4 Mini" }
+            ]
+          }
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openclaw-home
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: openclaw
+  labels:
+    app: openclaw
+spec:
+  restartPolicy: Always
+  initContainers:
+    # The named volume mounts the whole /sandbox: podman's copy-up populates it
+    # from the image (owned by the runtime user), so state is writable without
+    # any chown dance. Seed openclaw.json into it only if absent.
+    - name: init-config
+      image: quay.io/aipcc/base-images/agentic/openclaw:latest
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          mkdir -p /sandbox/.openclaw
+          if [ ! -f /sandbox/.openclaw/openclaw.json ]; then
+            cp /config/openclaw.json /sandbox/.openclaw/openclaw.json
+            echo "[init-config] seeded openclaw.json from ConfigMap"
+          else
+            echo "[init-config] openclaw.json already present; leaving as-is"
+          fi
+      volumeMounts:
+        - name: claw-home
+          mountPath: /sandbox
+        - name: config
+          mountPath: /config
+          readOnly: true
+  containers:
+    - name: gateway
+      image: quay.io/aipcc/base-images/agentic/openclaw:latest
+      # Keep the image's entrypoint.sh; only override CMD.
+      args:
+        - openclaw
+        - gateway
+        - run
+      ports:
+        - name: gateway
+          containerPort: 18789
+          protocol: TCP
+      env:
+        - name: OPENCLAW_STATE_DIR
+          value: /sandbox/.openclaw
+        - name: OPENCLAW_CONFIG_PATH
+          value: /sandbox/.openclaw/openclaw.json
+        - name: OPENCLAW_GATEWAY_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: openclaw-gateway-token
+              key: token
+        - name: OPENAI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: openclaw-llm
+              key: api-key
+      startupProbe:
+        tcpSocket:
+          port: 18789
+        failureThreshold: 60
+        periodSeconds: 5
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 18789
+        periodSeconds: 30
+        timeoutSeconds: 15
+        failureThreshold: 5
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: 18789
+        periodSeconds: 10
+        timeoutSeconds: 10
+      volumeMounts:
+        - name: claw-home
+          mountPath: /sandbox
+        - name: tmp-volume
+          mountPath: /tmp
+  volumes:
+    - name: claw-home
+      persistentVolumeClaim:
+        claimName: openclaw-home
+    - name: config
+      configMap:
+        name: openclaw-config
+    - name: tmp-volume
+      emptyDir: {}

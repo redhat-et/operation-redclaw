@@ -1,0 +1,137 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openclaw
+  labels:
+    app: openclaw
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openclaw
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: openclaw
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Create the state dir owned by the OpenShift-assigned UID (so OpenClaw's
+        # chmod 0700 on the state dir succeeds), then seed openclaw.json from the
+        # ConfigMap only if the PVC does not already have one. This preserves
+        # user/runtime edits across restarts while fresh PVCs always get the seed.
+        - name: init-config
+          image: quay.io/aipcc/base-images/agentic/openclaw:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              mkdir -p -m 0700 /mnt/pvc/state
+              if [ ! -f /mnt/pvc/state/openclaw.json ]; then
+                cp /config/openclaw.json /mnt/pvc/state/openclaw.json
+                echo "[init-config] seeded openclaw.json from ConfigMap"
+              else
+                echo "[init-config] openclaw.json already present; leaving as-is"
+              fi
+          resources:
+            requests:
+              memory: 16Mi
+              cpu: 10m
+            limits:
+              memory: 64Mi
+              cpu: 50m
+          volumeMounts:
+            - name: claw-home
+              mountPath: /mnt/pvc
+            - name: config
+              mountPath: /config
+              readOnly: true
+      containers:
+        - name: gateway
+          image: quay.io/aipcc/base-images/agentic/openclaw:latest
+          imagePullPolicy: IfNotPresent
+          # Keep the image's entrypoint.sh; only override CMD. All gateway
+          # settings (mode/bind/auth) come from the seeded openclaw.json.
+          args:
+            - openclaw
+            - gateway
+            - run
+          ports:
+            - name: gateway
+              containerPort: 18789
+              protocol: TCP
+          env:
+            - name: OPENCLAW_STATE_DIR
+              value: /sandbox/.openclaw
+            - name: OPENCLAW_CONFIG_PATH
+              value: /sandbox/.openclaw/openclaw.json
+            - name: OPENCLAW_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openclaw-gateway-token
+                  key: token
+            # OpenClaw resolves the OpenAI provider key from this env var.
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: openclaw-llm
+                  key: api-key
+          resources:
+            requests:
+              memory: 1Gi
+              cpu: 250m
+            limits:
+              memory: 4Gi
+              cpu: "2"
+          startupProbe:
+            tcpSocket:
+              port: 18789
+            failureThreshold: 60
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 18789
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 18789
+            periodSeconds: 10
+            timeoutSeconds: 10
+          volumeMounts:
+            - name: claw-home
+              mountPath: /sandbox/.openclaw
+              subPath: state
+            - name: tmp-volume
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: claw-home
+          persistentVolumeClaim:
+            claimName: openclaw-home
+        - name: config
+          configMap:
+            name: openclaw-config
+        - name: tmp-volume
+          emptyDir: {}

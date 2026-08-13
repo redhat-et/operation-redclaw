@@ -1,0 +1,48 @@
+# Seed configuration. Portable across clusters/routes: no hostname is baked in.
+# gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback lets the browser
+# Control UI accept the origin matching the incoming Host header, so the same
+# ConfigMap works behind any Route without edits. Token auth is the real gate.
+# The provider API key is NOT here — it is read from the OPENAI_API_KEY env var,
+# which the Deployment injects from the openclaw-llm Secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openclaw-config
+data:
+  openclaw.json: |
+    {
+      "gateway": {
+        "mode": "local",
+        "bind": "lan",
+        "auth": { "mode": "token" },
+        "controlUi": {
+          "dangerouslyAllowHostHeaderOriginFallback": true,
+          "dangerouslyDisableDeviceAuth": true
+        }
+      },
+      "agents": {
+        "defaults": {
+          "model": { "primary": "openai/gpt-5.5" },
+          "workspace": "~/.openclaw/workspace"
+        },
+        "list": [
+          {
+            "id": "default",
+            "name": "OpenClaw Assistant",
+            "workspace": "~/.openclaw/workspace"
+          }
+        ]
+      },
+      "models": {
+        "providers": {
+          "openai": {
+            "baseUrl": "https://api.openai.com/v1",
+            "models": [
+              { "id": "gpt-5.5", "name": "GPT-5.5" },
+              { "id": "gpt-5.4", "name": "GPT-5.4" },
+              { "id": "gpt-5.4-mini", "name": "GPT-5.4 Mini" }
+            ]
+          }
+        }
+      }
+    }
